@@ -11,6 +11,8 @@
 
 ### Improved
 
+- **New app icon.** The headphones-and-books emblem now sits on the cover of a leather-bound book. Used for the favicon (SVG + PNG), the search empty state, and new 192/512px PWA and Apple touch icons.
+
 - **Redesign the downloaded library as metadata-driven book cards.** EPUB author, title, and series metadata now identify logical books; alternate files and formats are grouped under one responsive card with per-file download and delete actions. Organized folders reconcile minor metadata title differences, while non-EPUB files retain path-based fallbacks.
 
 ### Fixed

@@ -9,7 +9,7 @@ import image from "../../assets/reading.svg";
     <img
       :src="icon"
       alt="OpenBooks ABS library icon"
-      class="h-20 w-20 rounded-full shadow-lg shadow-slate-200/70 ring-1 ring-slate-200 dark:shadow-black/30 dark:ring-slate-700" />
+      class="h-24 w-24 drop-shadow-lg" />
     <h2 class="text-2xl font-light text-slate-500 dark:text-slate-400">
       Search a book to get started.
     </h2>
