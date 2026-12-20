@@ -30,7 +30,7 @@ func expireCooldown(h *ircHub) {
 // resolveCurrent pops the in-flight search and records its outcome, mirroring
 // what the terminal event handlers do. Returns the recovered flag.
 func resolveCurrent(h *ircHub) bool {
-	_, st := h.popCurrentSearch()
+	st := h.popCurrentSearch()
 	if st == nil {
 		return false
 	}
@@ -44,7 +44,7 @@ func resolveCurrent(h *ircHub) bool {
 // reset it.
 func rescuedSearch(t *testing.T, h *ircHub, sess *session, query string) {
 	t.Helper()
-	st, _ := h.prepareSearch(sess, query)
+	st, _ := h.prepareSearch(sess, nil, query)
 	if st.bot != "search" {
 		t.Fatalf("expected primary bot 'search', got %q", st.bot)
 	}
@@ -61,7 +61,7 @@ func TestPrepareSearchUsesPrimaryWhenHealthy(t *testing.T) {
 	h := newTestHub(t)
 	sess := newSession("test")
 
-	st, superseded := h.prepareSearch(sess, "dune")
+	st, superseded := h.prepareSearch(sess, nil, "dune")
 	if len(superseded) != 0 {
 		t.Fatalf("expected no superseded searches, got %d", len(superseded))
 	}
@@ -77,7 +77,7 @@ func TestPrimaryTimeoutRetriesFallback(t *testing.T) {
 	h := newTestHub(t)
 	sess := newSession("test")
 
-	st, _ := h.prepareSearch(sess, "dune")
+	st, _ := h.prepareSearch(sess, nil, "dune")
 	if !h.searchTimedOut(st) {
 		t.Fatal("expected retry onto fallback, got final failure")
 	}
@@ -96,7 +96,7 @@ func TestRetriedSearchFailsAfterFallbackTimeout(t *testing.T) {
 	h := newTestHub(t)
 	sess := newSession("test")
 
-	st, _ := h.prepareSearch(sess, "q")
+	st, _ := h.prepareSearch(sess, nil, "q")
 	h.searchTimedOut(st) // → retry onto fallback
 	if st.bot != "searchook" {
 		t.Fatalf("expected fallback after retry, got %q", st.bot)
@@ -129,7 +129,7 @@ func TestRescuedSearchesDegradeToFallback(t *testing.T) {
 	}
 
 	// Degraded → straight to fallback, no wasted primary attempt.
-	st, _ := h.prepareSearch(sess, "q")
+	st, _ := h.prepareSearch(sess, nil, "q")
 	if st.bot != "searchook" || st.probe {
 		t.Fatalf("expected fallback while degraded, got bot=%q probe=%v", st.bot, st.probe)
 	}
@@ -148,7 +148,7 @@ func TestDegradedCooldownProbesPrimaryAndRecovers(t *testing.T) {
 	}
 
 	// During cooldown → fallback directly; fallback success keeps degraded.
-	st, _ := h.prepareSearch(sess, "q")
+	st, _ := h.prepareSearch(sess, nil, "q")
 	if st.bot != "searchook" {
 		t.Fatalf("expected fallback during cooldown, got %q", st.bot)
 	}
@@ -159,7 +159,7 @@ func TestDegradedCooldownProbesPrimaryAndRecovers(t *testing.T) {
 
 	// Cooldown expires → probe primary.
 	expireCooldown(h)
-	probe, _ := h.prepareSearch(sess, "q")
+	probe, _ := h.prepareSearch(sess, nil, "q")
 	if probe.bot != "search" || !probe.probe {
 		t.Fatalf("expected primary probe after cooldown, got bot=%q probe=%v", probe.bot, probe.probe)
 	}
@@ -181,7 +181,7 @@ func TestDegradedCooldownProbesPrimaryAndRecovers(t *testing.T) {
 
 	// Next probe resolves on the primary → recovery.
 	expireCooldown(h)
-	probe2, _ := h.prepareSearch(sess, "q")
+	probe2, _ := h.prepareSearch(sess, nil, "q")
 	if probe2.bot != "search" || !probe2.probe {
 		t.Fatalf("expected second primary probe, got bot=%q probe=%v", probe2.bot, probe2.probe)
 	}
@@ -197,7 +197,7 @@ func TestSearchProgressAdvancesPhase(t *testing.T) {
 	h := newTestHub(t)
 	sess := newSession("test")
 
-	st, _ := h.prepareSearch(sess, "q")
+	st, _ := h.prepareSearch(sess, nil, "q")
 	h.searchProgress()
 	if st.phase != searchAwaitingResult {
 		t.Fatalf("expected phase awaitingResult after progress, got %v", st.phase)
@@ -215,8 +215,8 @@ func TestSupersededSearchIsClosedOut(t *testing.T) {
 	h := newTestHub(t)
 	sess := newSession("test")
 
-	st1, _ := h.prepareSearch(sess, "first")
-	st2, superseded := h.prepareSearch(sess, "second")
+	st1, _ := h.prepareSearch(sess, nil, "first")
+	st2, superseded := h.prepareSearch(sess, nil, "second")
 	if len(superseded) != 1 || superseded[0] != st1 {
 		t.Fatalf("expected st1 to be superseded, got %v", superseded)
 	}
@@ -239,10 +239,10 @@ func TestPopCurrentSearchStopsWatchdog(t *testing.T) {
 	h := newTestHub(t)
 	sess := newSession("test")
 
-	st, _ := h.prepareSearch(sess, "q")
-	clients, popped := h.popCurrentSearch()
-	if popped != st || clients != nil {
-		t.Fatalf("unexpected pop result: st=%v clients=%v", popped, clients)
+	st, _ := h.prepareSearch(sess, nil, "q")
+	popped := h.popCurrentSearch()
+	if popped != st {
+		t.Fatalf("unexpected pop result: st=%v", popped)
 	}
 	select {
 	case <-st.done:

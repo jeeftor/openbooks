@@ -24,6 +24,7 @@ import (
 type sharedSearchJob struct {
 	query   string
 	session *session
+	client  *Client
 }
 
 // sharedDownloadJob is a download request from a specific session queued to the hub.
@@ -32,19 +33,48 @@ type sharedDownloadJob struct {
 	title   string
 	author  string
 	session *session
+	client  *Client
 }
 
 // sharedSlotHandle coordinates the one-time release of a download semaphore slot
-// and carries a reference to the session that requested the download for result routing.
+// and tracks the client/tab that owns the download for result routing.
 type sharedSlotHandle struct {
-	once    sync.Once
-	done    chan struct{}
-	session *session
-	hub     *ircHub
+	once     sync.Once
+	done     chan struct{}
+	session  *session
+	client   *Client
+	clientMu sync.RWMutex
+	hub      *ircHub
 }
 
-func newSharedSlotHandle(sess *session, hub *ircHub) *sharedSlotHandle {
-	return &sharedSlotHandle{done: make(chan struct{}), session: sess, hub: hub}
+func newSharedSlotHandle(sess *session, client *Client, hub *ircHub) *sharedSlotHandle {
+	return &sharedSlotHandle{done: make(chan struct{}), session: sess, client: client, hub: hub}
+}
+
+// notify sends a download-lifecycle message to the owning tab, falling back to
+// another tab in the same session when the owner has already disconnected.
+func (h *sharedSlotHandle) notify(msg interface{}) *Client {
+	if h == nil {
+		return nil
+	}
+	h.clientMu.Lock()
+	defer h.clientMu.Unlock()
+	target := sendToOwnerOrFallback(h.session, h.client, msg)
+	if target != nil {
+		// Ownership is sticky after the first fallback so progress, prompts, and
+		// completion do not scatter randomly across multiple surviving tabs.
+		h.client = target
+	}
+	return target
+}
+
+func (h *sharedSlotHandle) owner() *Client {
+	if h == nil {
+		return nil
+	}
+	h.clientMu.RLock()
+	defer h.clientMu.RUnlock()
+	return h.client
 }
 
 func (h *sharedSlotHandle) release() {
@@ -77,6 +107,7 @@ const (
 // inflightSearch tracks the one search currently awaiting a bot response.
 type inflightSearch struct {
 	session *session
+	client  *Client
 	query   string
 	bot     string        // bot nick the current attempt was sent to
 	phase   searchPhase   // guarded by hub.currentMu
@@ -84,6 +115,17 @@ type inflightSearch struct {
 	retried bool          // true when the query was already re-sent to the fallback bot
 	done    chan struct{} // closed when the search resolves or is superseded
 	rearm   chan struct{} // signalled (cap 1) when phase advances to searchAwaitingResult
+}
+
+// notify sends search progress only to the tab that initiated the search.
+// Other tabs must not have the item they are viewing overwritten by results
+// they did not request. Duplicate explicit searches still receive cached
+// results through ResultCache subscriptions.
+func (st *inflightSearch) notify(msg interface{}) {
+	if st == nil || st.session == nil {
+		return
+	}
+	st.session.sendToTabOwner(st.client, msg)
 }
 
 // ircHub owns the single shared IRC connection for all frontend sessions.
@@ -104,9 +146,9 @@ type ircHub struct {
 	// Search-bot health state, guarded by currentMu. primaryTimeouts counts
 	// consecutive timeouts on searches sent to the primary bot; fallback-bot
 	// outcomes neither increment nor reset it.
-	primaryTimeouts  int
-	searchDegraded   bool
-	degradedUntil    time.Time
+	primaryTimeouts int
+	searchDegraded  bool
+	degradedUntil   time.Time
 
 	// lastElevated is the previously logged elevated-user list; used to
 	// dedupe the periodic NAMES refresh so logs only change on diff.
@@ -210,7 +252,7 @@ func (h *ircHub) connectAndRun() {
 }
 
 // clearAndNotifyCurrentSearch clears the in-flight search and notifies its
-// clients that the connection dropped so they don't wait indefinitely.
+// owning tab that the connection dropped so it doesn't wait indefinitely.
 func (h *ircHub) clearAndNotifyCurrentSearch() {
 	h.currentMu.Lock()
 	st := h.current
@@ -224,7 +266,7 @@ func (h *ircHub) clearAndNotifyCurrentSearch() {
 
 	if st != nil {
 		h.srv.resultCache.CancelInFlight(query)
-		broadcastToClients(st.session.getClients(), newErrorResponse("IRC connection lost — please retry your search."))
+		st.notify(newErrorResponse("IRC connection lost — please retry your search."))
 	}
 }
 
@@ -248,7 +290,7 @@ func (h *ircHub) processSearchQueue() {
 				} else {
 					msg = fmt.Sprintf("Search queued — sending in %.0fs…", wait.Seconds())
 				}
-				broadcastToClients(job.session.getClients(), newStatusResponse(NOTIFY, msg))
+				job.session.sendToTabOwner(job.client, newStatusResponse(NOTIFY, msg))
 				select {
 				case <-time.After(wait):
 				case <-h.ctx.Done():
@@ -258,17 +300,17 @@ func (h *ircHub) processSearchQueue() {
 
 			h.srv.logBuf.info(fmt.Sprintf("CLIENT (%s): 🔍 IRC SEARCH → %q", job.session.username, job.query))
 			h.srv.log.Printf("CLIENT (%s): IRC SEARCH → %q\n", job.session.username, job.query)
-			broadcastToClients(job.session.getClients(), newStatusResponse(NOTIFY, fmt.Sprintf("Searching for %q…", job.query)))
+			job.session.sendToTabOwner(job.client, newStatusResponse(NOTIFY, fmt.Sprintf("Searching for %q…", job.query)))
 
-			st, superseded := h.prepareSearch(job.session, job.query)
+			st, superseded := h.prepareSearch(job.session, job.client, job.query)
 			for _, prev := range superseded {
-				broadcastToClients(prev.session.getClients(), newStatusResponse(WARNING, "Search superseded by a newer query."))
+				prev.notify(newStatusResponse(WARNING, "Search superseded by a newer query."))
 			}
 			if !strings.EqualFold(st.bot, h.srv.config.SearchBot) {
-				broadcastToClients(job.session.getClients(), newStatusResponse(NOTIFY,
+				job.session.sendToTabOwner(job.client, newStatusResponse(NOTIFY,
 					fmt.Sprintf("Primary search bot unresponsive — trying %q instead.", st.bot)))
 			} else if st.probe {
-				broadcastToClients(job.session.getClients(), newStatusResponse(NOTIFY, "Retrying primary search bot…"))
+				job.session.sendToTabOwner(job.client, newStatusResponse(NOTIFY, "Retrying primary search bot…"))
 			}
 
 			core.SearchBook(h.irc, st.bot, job.query)
@@ -307,24 +349,24 @@ func (h *ircHub) processDownloadQueue() {
 				botName = job.book[1:idx]
 			}
 			h.srv.logBuf.info(fmt.Sprintf("📡 Requesting from %s — waiting for IRC bot to send file…", botName))
-			broadcastToClients(job.session.getClients(), newDownloadWaitingResponse(botName, job.title))
+			handle := newSharedSlotHandle(job.session, job.client, h)
+			handle.notify(newDownloadWaitingResponse(botName, job.title))
 
-			handle := newSharedSlotHandle(job.session, h)
 			h.pendingSlots <- handle
 
 			core.DownloadBook(h.irc, job.book)
 
-			go func(handle *sharedSlotHandle, bot, title string, sess *session) {
+			go func(handle *sharedSlotHandle, bot, title string) {
 				select {
 				case <-time.After(5 * time.Minute):
-					broadcastToClients(sess.getClients(), newDownloadWaitingClear())
+					handle.notify(newDownloadWaitingClear())
 					h.srv.logBuf.warn(fmt.Sprintf("⏱️  Timed out waiting for %s — bot may be offline or throttling. Skipping.", bot))
 					handle.release()
 				case <-handle.done:
 				case <-h.ctx.Done():
 					handle.release()
 				}
-			}(handle, botName, job.title, job.session)
+			}(handle, botName, job.title)
 
 		case <-h.ctx.Done():
 			return
@@ -374,7 +416,7 @@ func (h *ircHub) buildEventHandler() core.EventHandler {
 // current health state, installs it as the in-flight search, and returns it
 // along with any searches it superseded. A still-pending previous search is
 // closed out and its result-cache waiters released so they don't hang.
-func (h *ircHub) prepareSearch(sess *session, query string) (*inflightSearch, []*inflightSearch) {
+func (h *ircHub) prepareSearch(sess *session, client *Client, query string) (*inflightSearch, []*inflightSearch) {
 	h.currentMu.Lock()
 	defer h.currentMu.Unlock()
 
@@ -396,6 +438,7 @@ func (h *ircHub) prepareSearch(sess *session, query string) (*inflightSearch, []
 
 	st := &inflightSearch{
 		session: sess,
+		client:  client,
 		query:   query,
 		bot:     bot,
 		probe:   probe,
@@ -502,7 +545,7 @@ func (h *ircHub) searchTimedOut(st *inflightSearch) bool {
 		msg := fmt.Sprintf("IRC search timed out waiting for %s from %q — retrying with %q (query: %q)", waited, attemptedBot, fallback, st.query)
 		h.srv.log.Printf("IRC HUB: %s\n", msg)
 		h.srv.logBuf.warn(msg)
-		broadcastToClients(st.session.getClients(), newStatusResponse(NOTIFY,
+		st.notify(newStatusResponse(NOTIFY,
 			fmt.Sprintf("%s didn't respond — trying %s…", attemptedBot, fallback)))
 		if enteredDegraded {
 			h.announceDegraded()
@@ -520,7 +563,7 @@ func (h *ircHub) searchTimedOut(st *inflightSearch) bool {
 	msg := fmt.Sprintf("IRC search timed out waiting for %s from %q (query: %q)", waited, attemptedBot, st.query)
 	h.srv.log.Printf("IRC HUB: %s\n", msg)
 	h.srv.logBuf.warn(msg)
-	broadcastToClients(st.session.getClients(), newErrorResponse(
+	st.notify(newErrorResponse(
 		fmt.Sprintf("Search bot %q isn't responding — it may be down. Try again later.", attemptedBot)))
 	h.srv.resultCache.CancelInFlight(st.query)
 
@@ -575,34 +618,32 @@ func (h *ircHub) peekCurrentSearch() *inflightSearch {
 // only when the results filename plausibly belongs to its query. stale=true
 // means the filename belongs to a different (usually timed-out) query: the
 // in-flight search is left intact so the real response can still resolve it.
-func (h *ircHub) popCurrentSearchForFile(filename string) (clients []*Client, st *inflightSearch, stale bool) {
+func (h *ircHub) popCurrentSearchForFile(filename string) (st *inflightSearch, stale bool) {
 	h.currentMu.Lock()
 	defer h.currentMu.Unlock()
 	st = h.current
 	if st == nil {
-		return nil, nil, false
+		return nil, false
 	}
 	if filename != "" && !core.QueryMatchesResultsFilename(st.query, filename) {
-		return nil, nil, true
+		return nil, true
 	}
 	h.current = nil
 	close(st.done)
-	clients = st.session.getClients()
-	return clients, st, false
+	return st, false
 }
 
 // popCurrentSearch clears the in-flight search state — stopping its watchdog —
-// and returns its clients along with the search record.
-func (h *ircHub) popCurrentSearch() (clients []*Client, st *inflightSearch) {
+// and returns the search record.
+func (h *ircHub) popCurrentSearch() (st *inflightSearch) {
 	h.currentMu.Lock()
 	defer h.currentMu.Unlock()
 	st = h.current
 	h.current = nil
 	if st != nil {
 		close(st.done)
-		clients = st.session.getClients()
 	}
-	return
+	return st
 }
 
 // announceDegraded logs and broadcasts the one-time warning emitted when the
@@ -650,7 +691,7 @@ func (h *ircHub) searchResultHandler() core.HandlerFunc {
 		// Stale-result guard + pop, atomically: a results file belonging to a
 		// different (usually timed-out) query must not be attributed to the
 		// in-flight search, and the check must not race a newer dispatch.
-		clients, st, stale := h.popCurrentSearchForFile(dccFilename)
+		st, stale := h.popCurrentSearchForFile(dccFilename)
 		if stale {
 			if cur := h.peekCurrentSearch(); cur != nil {
 				h.srv.logBuf.warn(fmt.Sprintf("Ignoring stale search result %q — in-flight search is %q", dccFilename, cur.query))
@@ -669,14 +710,14 @@ func (h *ircHub) searchResultHandler() core.HandlerFunc {
 		extractedPath, err := core.DownloadExtractDCCString(h.srv.config.DownloadDir, text, nil)
 		if err != nil {
 			h.srv.logBuf.error(fmt.Sprintf("Search download failed: %v", err))
-			broadcastToClients(clients, newErrorResponse("Error when downloading search results."))
+			st.notify(newErrorResponse("Error when downloading search results."))
 			h.srv.resultCache.CancelInFlight(query)
 			return
 		}
 
 		bookResults, parseErrors, err := core.ParseSearchFile(extractedPath)
 		if err != nil {
-			broadcastToClients(clients, newErrorResponse("Error when parsing search results."))
+			st.notify(newErrorResponse("Error when parsing search results."))
 			h.srv.resultCache.CancelInFlight(query)
 			return
 		}
@@ -684,13 +725,13 @@ func (h *ircHub) searchResultHandler() core.HandlerFunc {
 
 		if len(bookResults) == 0 && len(parseErrors) == 0 {
 			h.srv.logBuf.info("IRC: no results returned for query")
-			broadcastToClients(clients, newErrorResponse("No results found for the query."))
+			st.notify(newErrorResponse("No results found for the query."))
 			h.srv.resultCache.CancelInFlight(query)
 			return
 		}
 
 		h.srv.logBuf.info(fmt.Sprintf("🔍 Search results: %d found, %d unparseable", len(bookResults), len(parseErrors)))
-		broadcastToClients(clients, newSearchResponse(bookResults, parseErrors, string(rawResults)))
+		st.notify(newSearchResponse(bookResults, parseErrors, string(rawResults)))
 		os.Remove(extractedPath)
 
 		if query != "" {
@@ -711,8 +752,10 @@ func (h *ircHub) bookResultHandler() core.HandlerFunc {
 		}
 
 		var sess *session
+		var owner *Client
 		if handle != nil {
 			sess = handle.session
+			owner = handle.owner()
 		}
 
 		dir := h.srv.config.DownloadDir
@@ -720,7 +763,7 @@ func (h *ircHub) bookResultHandler() core.HandlerFunc {
 		if err := staging.EnsureStagingDir(dir); err != nil {
 			h.srv.logBuf.error("Failed to create staging directory.")
 			if sess != nil {
-				broadcastToClients(sess.getClients(), newDownloadFailedResponse("Failed to prepare download directory."))
+				handle.notify(newDownloadFailedResponse("Failed to prepare download directory."))
 			}
 			if handle != nil {
 				handle.release()
@@ -729,9 +772,9 @@ func (h *ircHub) bookResultHandler() core.HandlerFunc {
 		}
 		stage := staging.StagingDir(dir)
 
-		if sess != nil {
-			broadcastToClients(sess.getClients(), newDownloadWaitingClear())
-			broadcastToClients(sess.getClients(), newDownloadStartedResponse())
+		if handle != nil {
+			handle.notify(newDownloadWaitingClear())
+			handle.notify(newDownloadStartedResponse())
 		}
 
 		var ircFilenamePreview string
@@ -749,7 +792,7 @@ func (h *ircHub) bookResultHandler() core.HandlerFunc {
 		if err != nil {
 			sess_lb.error(fmt.Sprintf("Download failed: %v", err))
 			if sess != nil {
-				broadcastToClients(sess.getClients(), newDownloadFailedResponse("Error when downloading book."))
+				handle.notify(newDownloadFailedResponse("Error when downloading book."))
 			}
 			if handle != nil {
 				handle.release()
@@ -779,8 +822,8 @@ func (h *ircHub) bookResultHandler() core.HandlerFunc {
 
 		config := h.srv.config
 		if len(config.PostProcessCmd) > 0 {
-			if sess != nil {
-				broadcastToClients(sess.getClients(), newPostProcessStartedResponse())
+			if handle != nil {
+				handle.notify(newPostProcessStartedResponse())
 			}
 		}
 		runPostProcess(config.PostProcessCmd, extractedPath, sess_lb)
@@ -842,17 +885,17 @@ func (h *ircHub) bookResultHandler() core.HandlerFunc {
 				sess_lb.warn(fmt.Sprintf("⚠️  Auto-rename conflict — using: %s", filepath.ToSlash(rel)))
 			}
 			sess_lb.info(fmt.Sprintf("🤖 Auto-renamed [%s]: %s", choice.OptionID, ircFilename))
-			finalizeRename(choice, options, meta, ircFilename, extractedPath, stagedOriginalPath, finalPath, dir, config, sess_lb, sess, h.srv.seriesRegistry)
+			finalizeRename(choice, options, meta, ircFilename, extractedPath, stagedOriginalPath, finalPath, dir, config, sess_lb, sess, owner, h.srv.seriesRegistry)
 			return
 		}
 
-		currentClient := sess.getAnyClient()
+		currentClient := sess.preferredClient(owner)
 		if currentClient == nil {
 			saveToStaged()
 			return
 		}
 
-		safeSend(currentClient, RenamePromptResponse{
+		prompt := RenamePromptResponse{
 			StatusResponse: StatusResponse{
 				MessageType:      RENAME_PROMPT,
 				NotificationType: NOTIFY,
@@ -864,17 +907,40 @@ func (h *ircHub) bookResultHandler() core.HandlerFunc {
 			ReplaceSpace: config.ReplaceSpace,
 			CoverBase64:  coverBase64,
 			CoverMime:    coverMime,
-		})
+		}
+		safeSend(currentClient, prompt)
+
+		// transferRenameOwnership re-homes an open prompt when its tab disconnects.
+		// A same-tab reconnect is preferred; otherwise any other tab in this browser
+		// session may take over. With no remaining tab, the book is staged safely.
+		transferRenameOwnership := func(messages ...interface{}) bool {
+			next := sess.preferredClient(currentClient)
+			if next == nil || next == currentClient {
+				return false
+			}
+			currentClient = next
+			for _, msg := range messages {
+				safeSend(currentClient, msg)
+			}
+			return true
+		}
 
 		var choice RenameChoice
-		select {
-		case choice = <-currentClient.renameConfirm:
-		case <-time.After(30 * time.Minute):
-			sess_lb.warn(fmt.Sprintf("Rename timed out — keeping IRC filename: %s", ircFilename))
-			choice = RenameChoice{OptionID: "keep"}
-		case <-currentClient.ctx.Done():
-			saveToStaged()
-			return
+	initialRenameWait:
+		for {
+			select {
+			case choice = <-currentClient.renameConfirm:
+				break initialRenameWait
+			case <-time.After(30 * time.Minute):
+				sess_lb.warn(fmt.Sprintf("Rename timed out — keeping IRC filename: %s", ircFilename))
+				choice = RenameChoice{OptionID: "keep"}
+				break initialRenameWait
+			case <-currentClient.ctx.Done():
+				if !transferRenameOwnership(prompt) {
+					saveToStaged()
+					return
+				}
+			}
 		}
 
 		if choice.OptionID == "queue_later" {
@@ -885,26 +951,33 @@ func (h *ircHub) bookResultHandler() core.HandlerFunc {
 		for {
 			finalPath := staging.ResolveFinalPath(dir, choice, ircFilename, meta, config.ReplaceSpace)
 			if !staging.FileExists(finalPath) || choice.Force {
-				finalizeRename(choice, options, meta, ircFilename, extractedPath, stagedOriginalPath, finalPath, dir, config, sess_lb, sess, h.srv.seriesRegistry)
+				finalizeRename(choice, options, meta, ircFilename, extractedPath, stagedOriginalPath, finalPath, dir, config, sess_lb, sess, currentClient, h.srv.seriesRegistry)
 				return
 			}
 
 			rel, _ := filepath.Rel(dir, finalPath)
 			sess_lb.warn(fmt.Sprintf("⚠️  Rename conflict: %s already exists", filepath.ToSlash(rel)))
-			safeSend(currentClient, newFileConflictResponse(
+			conflict := newFileConflictResponse(
 				ircFilename, meta, options, config.ReplaceSpace,
 				coverBase64, coverMime, filepath.ToSlash(rel), "",
-			))
+			)
+			safeSend(currentClient, conflict)
 
-			select {
-			case choice = <-currentClient.renameConfirm:
-			case <-time.After(30 * time.Minute):
-				sess_lb.warn(fmt.Sprintf("Rename conflict timed out — keeping staged: %s", ircFilename))
-				saveToStaged()
-				return
-			case <-currentClient.ctx.Done():
-				saveToStaged()
-				return
+		conflictRenameWait:
+			for {
+				select {
+				case choice = <-currentClient.renameConfirm:
+					break conflictRenameWait
+				case <-time.After(30 * time.Minute):
+					sess_lb.warn(fmt.Sprintf("Rename conflict timed out — keeping staged: %s", ircFilename))
+					saveToStaged()
+					return
+				case <-currentClient.ctx.Done():
+					if !transferRenameOwnership(prompt, conflict) {
+						saveToStaged()
+						return
+					}
+				}
 			}
 
 			if choice.OptionID == "queue_later" {
@@ -917,7 +990,7 @@ func (h *ircHub) bookResultHandler() core.HandlerFunc {
 
 func (h *ircHub) noResultsHandler() core.HandlerFunc {
 	return func(_ string) {
-		clients, st := h.popCurrentSearch()
+		st := h.popCurrentSearch()
 		if st == nil {
 			h.srv.logBuf.info("Ignoring late 'no results' notice — no search in flight")
 			return
@@ -926,14 +999,14 @@ func (h *ircHub) noResultsHandler() core.HandlerFunc {
 			h.announceRecovery()
 		}
 		h.srv.logBuf.info("IRC: no results returned for query")
-		broadcastToClients(clients, newErrorResponse("No results found for the query."))
+		st.notify(newErrorResponse("No results found for the query."))
 		h.srv.resultCache.CancelInFlight(st.query)
 	}
 }
 
 func (h *ircHub) badServerHandler() core.HandlerFunc {
 	return func(_ string) {
-		clients, st := h.popCurrentSearch()
+		st := h.popCurrentSearch()
 		if st == nil {
 			h.srv.logBuf.info("Ignoring late 'server unavailable' notice — no search in flight")
 			return
@@ -942,7 +1015,7 @@ func (h *ircHub) badServerHandler() core.HandlerFunc {
 			h.announceRecovery()
 		}
 		h.srv.logBuf.warn("IRC: server unavailable, try another")
-		broadcastToClients(clients, newErrorResponse("Server is not available. Try another one."))
+		st.notify(newErrorResponse("Server is not available. Try another one."))
 		h.srv.resultCache.CancelInFlight(st.query)
 	}
 }
@@ -952,7 +1025,7 @@ func (h *ircHub) searchAcceptedHandler() core.HandlerFunc {
 		h.searchProgress()
 		h.srv.logBuf.info("IRC: search accepted by bot")
 		if st := h.peekCurrentSearch(); st != nil {
-			broadcastToClients(st.session.getClients(), newStatusResponse(NOTIFY, "Search accepted into the queue."))
+			st.notify(newStatusResponse(NOTIFY, "Search accepted into the queue."))
 		}
 	}
 }
@@ -962,7 +1035,7 @@ func (h *ircHub) matchesFoundHandler() core.HandlerFunc {
 		h.searchProgress()
 		h.srv.logBuf.info(fmt.Sprintf("IRC: %s matches found", num))
 		if st := h.peekCurrentSearch(); st != nil {
-			broadcastToClients(st.session.getClients(), newStatusResponse(NOTIFY, fmt.Sprintf("Found %s results for your query.", num)))
+			st.notify(newStatusResponse(NOTIFY, fmt.Sprintf("Found %s results for your query.", num)))
 		}
 	}
 }

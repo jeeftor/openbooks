@@ -58,6 +58,7 @@ func finalizeRename(
 	config *Config,
 	sess_lb *logSession,
 	sess *session,
+	owner *Client,
 	seriesReg *SeriesRegistry,
 ) {
 	optionLabel := choice.OptionID
@@ -106,6 +107,6 @@ func finalizeRename(
 	sess_lb.infoDetail(fmt.Sprintf("✅ Saved [%s]: %s", optionLabel, relSlash), savedDetail)
 
 	if sess != nil {
-		broadcastToClients(sess.getClients(), newDownloadResponse(finalPath, dir))
+		sendToOwnerOrFallback(sess, owner, newDownloadResponse(finalPath, dir))
 	}
 }

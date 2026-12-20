@@ -41,8 +41,13 @@ type downloadJob struct {
 
 // Client is a middleman between the websocket connection and the hub.
 type Client struct {
-	// Unique ID for the client (matches the browser cookie, used to look up the IRC session).
+	// Unique ID for the browser session (matches the OpenBooks cookie).
 	uuid uuid.UUID
+
+	// tabID is stable for the lifetime of one browser tab's JavaScript context,
+	// including automatic WebSocket reconnects. It lets the server distinguish
+	// a reconnecting owner from an unrelated tab using the same browser session.
+	tabID string
 
 	// IRC username for this client's session — used for logging and stats.
 	username string
@@ -56,7 +61,8 @@ type Client struct {
 	log *log.Logger
 
 	// Context is used to signal when this client should close.
-	ctx context.Context
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	// renameConfirm receives the user's rename decision from the WebSocket handler.
 	renameConfirm chan RenameChoice
@@ -66,7 +72,6 @@ type Client struct {
 	// line to clients that aren't viewing the panel.
 	ircSubscribed atomic.Bool
 }
-
 
 // readPump pumps messages from the websocket connection to the hub.
 //
@@ -81,6 +86,7 @@ func (server *server) readPump(c *Client) {
 		if sess := server.getSession(c.uuid); sess != nil {
 			sess.detachClient(c)
 		}
+		c.cancel()
 		c.conn.Close()
 		server.unregister <- c
 	}()

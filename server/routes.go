@@ -79,13 +79,26 @@ func (server *server) serveWs() http.HandlerFunc {
 		// Get or create the persistent IRC session for this browser UUID.
 		sess := server.getOrCreateSession(userId)
 
+		tabID := strings.TrimSpace(r.URL.Query().Get("tab"))
+		if tabID == "" {
+			// Older clients do not send a tab identity. A per-connection fallback is
+			// still safe: it simply cannot be matched to a later reconnect.
+			tabID = uuid.NewString()
+		}
+		if len(tabID) > 128 {
+			tabID = tabID[:128]
+		}
+
+		clientCtx, clientCancel := context.WithCancel(context.Background())
 		client := &Client{
 			conn:          conn,
 			send:          make(chan interface{}, 128),
 			uuid:          userId,
+			tabID:         tabID,
 			username:      sess.username,
 			log:           log.New(os.Stdout, fmt.Sprintf("CLIENT (%s): ", sess.username), log.LstdFlags|log.Lmsgprefix),
-			ctx:           context.Background(),
+			ctx:           clientCtx,
+			cancel:        clientCancel,
 			renameConfirm: make(chan RenameChoice, 1),
 		}
 
@@ -171,9 +184,10 @@ func (server *server) statsHandler() http.HandlerFunc {
 	}
 
 	return func(w http.ResponseWriter, r *http.Request) {
-		result := make([]statsReponse, 0, len(server.clients))
+		clients := server.allClients()
+		result := make([]statsReponse, 0, len(clients))
 
-		for _, client := range server.clients {
+		for _, client := range clients {
 			details := statsReponse{
 				UUID: client.uuid.String(),
 				Name: client.username,

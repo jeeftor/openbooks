@@ -116,6 +116,84 @@ func (sess *session) getAnyClient() *Client {
 	return nil
 }
 
+// hasClient reports whether c is currently attached to this session.
+func (sess *session) hasClient(c *Client) bool {
+	if c == nil {
+		return false
+	}
+	sess.mu.RLock()
+	defer sess.mu.RUnlock()
+	_, ok := sess.clients[c]
+	return ok
+}
+
+// clientWithTabID returns an attached client belonging to the same browser tab.
+// The tab ID is stable across automatic reconnects within one loaded page.
+func (sess *session) clientWithTabID(tabID string) *Client {
+	if tabID == "" {
+		return nil
+	}
+	sess.mu.RLock()
+	defer sess.mu.RUnlock()
+	for c := range sess.clients {
+		if c.tabID == tabID {
+			return c
+		}
+	}
+	return nil
+}
+
+// preferredClient returns preferred when it is still attached. If preferred is
+// a disconnected tab, its same-tab reconnect is preferred before falling back
+// to any other attached client in the session.
+func (sess *session) preferredClient(preferred *Client) *Client {
+	if sess.hasClient(preferred) {
+		return preferred
+	}
+	if preferred != nil {
+		if replacement := sess.clientWithTabID(preferred.tabID); replacement != nil {
+			return replacement
+		}
+	}
+	return sess.getAnyClient()
+}
+
+// sendToTabOwner sends msg to c or to a same-tab reconnect. It intentionally
+// does not fall back to an unrelated tab; search state is local to the tab
+// that requested it.
+func (sess *session) sendToTabOwner(c *Client, msg interface{}) bool {
+	target := c
+	if !sess.hasClient(target) {
+		if c == nil {
+			return false
+		}
+		// A reconnect within the same tab is the same logical search owner.
+		// Do not fall back to an unrelated tab here: unsolicited search results
+		// would overwrite whatever that tab is currently viewing.
+		target = sess.clientWithTabID(c.tabID)
+		if target == nil {
+			return false
+		}
+	}
+	safeSend(target, msg)
+	return true
+}
+
+// sendToOwnerOrFallback sends msg to owner when possible. If owner has
+// disconnected, another tab in the same session is used so downloaded-book
+// ownership is not lost. Returns the selected client, or nil when no tabs are open.
+func sendToOwnerOrFallback(sess *session, owner *Client, msg interface{}) *Client {
+	if sess == nil {
+		return nil
+	}
+	target := sess.preferredClient(owner)
+	if target == nil {
+		return nil
+	}
+	safeSend(target, msg)
+	return target
+}
+
 // hasInFlightDownload reports whether this session has downloads in progress.
 func (sess *session) hasInFlightDownload() bool {
 	return sess.inFlightDownloads.Load() > 0

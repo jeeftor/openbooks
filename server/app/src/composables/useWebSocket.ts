@@ -28,9 +28,19 @@ const MAX_RETRIES = 10;
 const INITIAL_DELAY = 1000;
 const MAX_DELAY = 30000;
 
+// Module-scoped and therefore unique to this loaded browser tab. WebSocket
+// reconnects reuse it, while a duplicate/new tab evaluates the module separately
+// and receives a different ID. A full page reload intentionally gets a new ID
+// because all in-page task state is recreated as well.
+const browserTabId =
+  typeof crypto !== "undefined" && "randomUUID" in crypto
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
 export function getWsUrl(): string {
   const url = new URL("/ws", window.location.href);
   url.protocol = url.protocol.replace("http", "ws");
+  url.searchParams.set("tab", browserTabId);
   if (import.meta.env.DEV) {
     url.port = "5228";
   }

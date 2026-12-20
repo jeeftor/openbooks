@@ -25,8 +25,10 @@ type server struct {
 	// ircHub owns the single shared IRC connection for all frontend sessions.
 	ircHub *ircHub
 
-	// Registered clients (active WebSocket connections).
-	clients map[uuid.UUID]*Client
+	// Registered clients (active WebSocket connections), grouped by browser
+	// session UUID. Multiple tabs can share one UUID and must all remain connected.
+	clients   map[uuid.UUID]map[*Client]struct{}
+	clientsMu sync.RWMutex
 
 	// IRC sessions keyed by browser UUID — persist beyond WebSocket disconnects
 	// so downloads continue in the background.
@@ -118,7 +120,7 @@ func New(config Config) *server {
 		register:    make(chan *Client),
 		unregister:  make(chan *Client),
 		broadcastCh: make(chan interface{}, 32),
-		clients:     make(map[uuid.UUID]*Client),
+		clients:     make(map[uuid.UUID]map[*Client]struct{}),
 		sessions:    make(map[uuid.UUID]*session),
 		log:         log.New(os.Stdout, "SERVER: ", log.LstdFlags|log.Lmsgprefix),
 		updateChecker: newGitHubUpdateChecker(log.New(
@@ -153,6 +155,109 @@ func (server *server) broadcastStagedCount() {
 	case server.broadcastCh <- newStagedBooksNotifyResponse(server.stagedBooks.Count()):
 	default:
 	}
+}
+
+// allClients returns a snapshot of every active WebSocket client across all sessions.
+func (server *server) allClients() []*Client {
+	server.clientsMu.RLock()
+	defer server.clientsMu.RUnlock()
+	var out []*Client
+	for _, bucket := range server.clients {
+		for client := range bucket {
+			out = append(out, client)
+		}
+	}
+	return out
+}
+
+// evictSameTabReconnects removes older connections that claim the same browser
+// tab identity. This preserves the old stale-connection cleanup for reconnects,
+// but scopes it to one tab instead of incorrectly evicting every other tab that
+// shares the same OpenBooks cookie.
+func (server *server) evictSameTabReconnects(client *Client) {
+	var stale []*Client
+
+	server.clientsMu.Lock()
+	if bucket := server.clients[client.uuid]; bucket != nil {
+		for existing := range bucket {
+			if existing != client && existing.tabID == client.tabID {
+				delete(bucket, existing)
+				stale = append(stale, existing)
+			}
+		}
+		if len(bucket) == 0 {
+			delete(server.clients, client.uuid)
+		}
+	}
+	server.clientsMu.Unlock()
+
+	if len(stale) == 0 {
+		return
+	}
+	if sess := server.getSession(client.uuid); sess != nil {
+		for _, old := range stale {
+			sess.detachClient(old)
+		}
+	}
+	for _, old := range stale {
+		if old.cancel != nil {
+			old.cancel()
+		}
+		if old.conn != nil {
+			old.conn.Close()
+		}
+		close(old.send)
+		server.log.Printf("Replaced stale connection for %s\n", old.username)
+	}
+}
+
+// registerClient adds client to the active registry without displacing other
+// connections for the same browser session.
+func (server *server) registerClient(client *Client) {
+	server.clientsMu.Lock()
+	defer server.clientsMu.Unlock()
+	bucket := server.clients[client.uuid]
+	if bucket == nil {
+		bucket = make(map[*Client]struct{})
+		server.clients[client.uuid] = bucket
+	}
+	bucket[client] = struct{}{}
+}
+
+// unregisterClient removes client from the active registry and closes its send
+// channel exactly once. Repeated unregisters are harmless.
+func (server *server) unregisterClient(client *Client) {
+	server.clientsMu.Lock()
+	bucket, ok := server.clients[client.uuid]
+	if !ok {
+		server.clientsMu.Unlock()
+		return
+	}
+	if _, ok := bucket[client]; !ok {
+		server.clientsMu.Unlock()
+		return
+	}
+	delete(bucket, client)
+	if len(bucket) == 0 {
+		delete(server.clients, client.uuid)
+	}
+	server.clientsMu.Unlock()
+	close(client.send)
+}
+
+// closeAllClients atomically clears the registry and returns the clients whose
+// send channels should be closed.
+func (server *server) closeAllClients() []*Client {
+	server.clientsMu.Lock()
+	defer server.clientsMu.Unlock()
+	var out []*Client
+	for uuidKey, bucket := range server.clients {
+		for client := range bucket {
+			out = append(out, client)
+		}
+		delete(server.clients, uuidKey)
+	}
+	return out
 }
 
 // getOrCreateSession returns the IRC session for the given user UUID, creating one if needed.
@@ -268,29 +373,17 @@ func (server *server) startClientHub(ctx context.Context) {
 	for {
 		select {
 		case client := <-server.register:
-			// Handle reconnect: if the same UUID is already registered (e.g. after
-			// a network drop), close the old connection so its goroutines exit.
-			if old, exists := server.clients[client.uuid]; exists {
-				old.conn.Close() // causes readPump ReadJSON to fail → defer fires
-				close(old.send)  // causes writePump to exit cleanly
-				server.log.Printf("Replaced stale connection for %s\n", old.username)
-			}
-			server.clients[client.uuid] = client
+			server.evictSameTabReconnects(client)
+			server.registerClient(client)
 		case client := <-server.unregister:
-			// Use pointer equality: if a new client replaced this one, skip the delete
-			// so we don't evict the replacement from the map.
-			if existing, ok := server.clients[client.uuid]; ok && existing == client {
-				close(client.send)
-				delete(server.clients, client.uuid)
-			}
+			server.unregisterClient(client)
 		case msg := <-server.broadcastCh:
-			for _, client := range server.clients {
+			for _, client := range server.allClients() {
 				safeSend(client, msg)
 			}
 		case <-ctx.Done():
-			for _, client := range server.clients {
+			for _, client := range server.closeAllClients() {
 				close(client.send)
-				delete(server.clients, client.uuid)
 			}
 			return
 		}

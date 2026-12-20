@@ -209,7 +209,9 @@ func (c *Client) sendSearchRequest(s *SearchRequest, server *server) {
 					cachedAt := result.Timestamp
 					resp := newSearchResponse(result.Books, result.Errors, "")
 					resp.CachedAt = &cachedAt
-					safeSend(c, resp)
+					if sess := server.getSession(c.uuid); sess != nil {
+						sess.sendToTabOwner(c, resp)
+					}
 				}
 			case <-c.ctx.Done():
 			}
@@ -233,7 +235,7 @@ func (c *Client) sendSearchRequest(s *SearchRequest, server *server) {
 	}
 
 	select {
-	case server.ircHub.searchQueue <- sharedSearchJob{query: s.Query, session: sess}:
+	case server.ircHub.searchQueue <- sharedSearchJob{query: s.Query, session: sess, client: c}:
 	default:
 		// Queue is full — cancel the in-flight mark so subscribers aren't left waiting.
 		server.resultCache.CancelInFlight(s.Query)
@@ -555,7 +557,7 @@ func (c *Client) sendDownloadRequest(d *DownloadRequest, server *server) {
 		c.send <- newStatusResponse(NOTIFY, "Download request received.")
 	}
 	sess.inFlightDownloads.Add(1)
-	server.ircHub.downloadQueue <- sharedDownloadJob{book: d.Book, title: title, author: d.Author, session: sess}
+	server.ircHub.downloadQueue <- sharedDownloadJob{book: d.Book, title: title, author: d.Author, session: sess, client: c}
 }
 
 // handleIrcSend sends a user-typed message to the IRC channel via the shared hub.
