@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.4.17 - 2026-12-20
+
 ### Added
 
 - **Search-bot watchdog with automatic fallback.** Searches now have a two-phase response timeout (`--search-response-timeout`, default 2m for any bot signal; `--search-result-timeout`, default 5m after the bot acknowledges). Each search that times out on the primary `--searchbot` automatically retries once on `--searchbot-fallback` (default `searchook`) before failing. After 3 consecutive primary timeouts the hub marks the primary as down, warns all clients, and routes searches to the fallback for a 30-minute cooldown before probing the primary again; recovery is announced when the primary responds. Set `--searchbot-fallback ""` to disable failover.
@@ -9,6 +11,7 @@
 - **Unhandled IRC NOTICE logging.** NOTICE lines that don't match known search-response patterns are now logged, making bot format changes visible during diagnosis.
 - **Filename metadata quick-fill in rename dialogs.** When EPUB metadata is missing or incorrect, the live and staged rename dialogs now offer clickable author-first/title-first interpretations parsed from the IRC filename, plus a title-only fallback for unsplit filenames. Suggestions are never applied automatically.
 - **Bundle audiobook-organizer (abo) in the `-calibre` image.** The calibre Dockerfile now fetches the static `audiobook-organizer` binary (`ABO_VERSION` build arg, defaults to v0.13.2) and ships a new `abo-pipeline` post-process script: each completed download is polished with `ebook-polish`, then organized into `/books` as `Author/Title/` via abo's flat mode. The default `CMD` now uses `abo-pipeline` for `--post-process-cmd`.
+- **Persistent abo pipeline log.** The `-calibre` image tees post-processing output to `/books/.abo-pipeline.log`, making polish and organization failures auditable after the fact.
 
 ### Improved
 
@@ -18,6 +21,7 @@
 
 ### Fixed
 
+- **Shared IRC hub with dead-connection recovery.** Browser sessions now share one IRC connection instead of leaking one permanent connection per cookie/session. Idle sessions are reaped, dead sockets are detected, write failures are surfaced, and the hub reconnects automatically — preventing silently lost searches and IRCHighway per-IP connection exhaustion.
 - **Rename filename field no longer rewrites itself while typing.** Editing the title in the live or staged rename dialog no longer replaces the current file name on every keystroke. Filename changes are now explicit via `Use title as filename` and `Use original filename` actions.
 - **Stop flooding stdout with the full #ebooks nicklist every 30s.** The IRC hub refreshes NAMES on a 30-second ticker to track which download bots are online, and was logging all ~350 elevated + regular nicks on every refresh (~25 MB/day of identical log lines). The server list is now only logged when the elevated (bot) roster actually changes, and the regular-user list is no longer dumped to stdout.
 - **Align the live IRC feed and prevent search UI bleed-through.** Timestamps now use a fixed column, wrapped messages align beneath their content, and the IRC and library overlays render above sticky search controls and table headers.
