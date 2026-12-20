@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## v0.4.18 - 2026-12-20
+
+### Fixed
+
+- **Multiple browser tabs can now stay open on the same OpenBooks session.** Tabs sharing the `OpenBooks` cookie no longer close each other as “stale” or trigger reconnect ping-pong. Each loaded tab now sends a stable tab identity with its WebSocket connection, so stale-connection cleanup applies only when that same tab reconnects.
+- **Search and download activity is scoped to the tab that started it.** Search results and progress no longer overwrite whatever an unrelated tab is viewing, while same-tab automatic reconnects still receive their in-flight results. Download ownership is sticky and can fall back to another tab when the initiating tab disappears.
+- **Rename prompts survive tab disconnects and handoff.** If the tab owning a rename prompt disconnects, the prompt moves to that tab's replacement connection or another open tab in the same session. If no tab remains, the downloaded book is safely staged instead of being lost.
+- **WebSocket disconnect cancellation now works.** Client contexts are actually cancelled on disconnect, allowing pending operations to clean up or transfer instead of waiting until their long timeouts.
+
 ## v0.4.17 - 2026-12-20
 
 ### Added
