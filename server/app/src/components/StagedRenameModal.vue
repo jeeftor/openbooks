@@ -2,6 +2,8 @@
 import { ref, computed, watch } from "vue";
 import { useAppStore } from "../stores/app";
 import { MessageType, type RenameOption } from "../types/messages";
+import FilenameMetadataSuggestions from "./shared/FilenameMetadataSuggestions.vue";
+import type { FilenameMetadataCandidate } from "../utils/filenameMetadata";
 import { sendMessage } from "../composables/useWebSocket";
 
 const appStore = useAppStore();
@@ -11,7 +13,6 @@ const editTitle = ref("");
 const editSeries = ref("");
 const editSeriesIndex = ref("");
 const editFileName = ref("");
-const fileNameEdited = ref(false);
 const selectedId = ref("keep");
 const customName = ref("");
 const rewriteMetadata = ref(false);
@@ -24,7 +25,6 @@ watch(
     editTitle.value = book.metadata?.title ?? "";
     editSeries.value = book.metadata?.series ?? "";
     editSeriesIndex.value = book.metadata?.series_index ?? "";
-    fileNameEdited.value = false;
     editFileName.value = defaultFileName(book.ircFilename, editTitle.value, book.replaceSpace);
     const ids = book.options.map((o) => o.id);
     if (ids.includes("series")) selectedId.value = "series";
@@ -124,12 +124,33 @@ watch(editSeries, () => {
   }
 });
 
-watch(editTitle, () => {
+const titleDerivedFileName = computed(() => {
   const b = book.value;
-  if (b && !fileNameEdited.value) {
-    editFileName.value = defaultFileName(b.ircFilename, editTitle.value, b.replaceSpace);
-  }
+  if (!b || !editTitle.value.trim()) return "";
+  return defaultFileName(b.ircFilename, editTitle.value, b.replaceSpace);
 });
+
+const showUseTitleFileName = computed(
+  () => titleDerivedFileName.value !== "" && titleDerivedFileName.value !== editFileName.value
+);
+
+const showUseOriginalFileName = computed(
+  () => !!book.value && editFileName.value !== book.value.ircFilename
+);
+
+function useTitleDerivedFileName() {
+  if (titleDerivedFileName.value) editFileName.value = titleDerivedFileName.value;
+}
+
+function useOriginalFileName() {
+  const b = book.value;
+  if (b) editFileName.value = b.ircFilename;
+}
+
+function applyFilenameCandidate(candidate: FilenameMetadataCandidate) {
+  if (candidate.author) editAuthor.value = candidate.author;
+  if (candidate.title) editTitle.value = candidate.title;
+}
 
 const hasMetadata = computed(
   () => !!(book.value?.metadata?.title || book.value?.metadata?.author)
@@ -314,7 +335,7 @@ function deleteBook() {
                 <span
                   v-else
                   class="text-[10px] px-1.5 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 font-medium"
-                  title="No embedded metadata — values parsed from the IRC filename"
+                  title="No embedded metadata — filename quick-fill options are shown below when available"
                 >📄 IRC filename</span>
                 <span
                   v-if="metadataEdited"
@@ -342,13 +363,30 @@ function deleteBook() {
                 class="w-full px-3 py-1.5 text-sm rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
               <label class="text-xs text-slate-500 dark:text-slate-400 text-right">File</label>
-              <input
-                v-model="editFileName"
-                type="text"
-                placeholder="book.epub"
-                class="w-full px-3 py-1.5 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
-                @input="fileNameEdited = true"
-              />
+              <div class="min-w-0 space-y-1">
+                <input
+                  v-model="editFileName"
+                  type="text"
+                  placeholder="book.epub"
+                  class="w-full px-3 py-1.5 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+                <div class="flex flex-wrap gap-x-3 gap-y-1">
+                  <button
+                    v-if="showUseTitleFileName"
+                    type="button"
+                    class="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
+                    title="Use the current title as the file name"
+                    @click="useTitleDerivedFileName"
+                  >Use title as filename</button>
+                  <button
+                    v-if="showUseOriginalFileName"
+                    type="button"
+                    class="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
+                    title="Use the original IRC filename"
+                    @click="useOriginalFileName"
+                  >Use original filename</button>
+                </div>
+              </div>
               <label class="text-xs text-slate-500 dark:text-slate-400 text-right self-start pt-2">Series</label>
               <div class="space-y-2">
                 <input
@@ -373,6 +411,12 @@ function deleteBook() {
                 </div>
               </div>
             </div>
+            <FilenameMetadataSuggestions
+              :irc-filename="book.ircFilename"
+              :current-author="editAuthor"
+              :current-title="editTitle"
+              @apply="applyFilenameCandidate"
+            />
           </div>
 
           <!-- Save-as options -->
