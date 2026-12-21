@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## v0.4.19 - 2026-12-21
+
+### Security
+
+- **Fixed a library path traversal vulnerability.** Encoded and doubly-encoded `../` path segments can no longer escape the configured download directory through library file read or delete requests. Regression tests cover direct, nested, absolute, NUL-containing, and double-encoded traversal paths.
+- **Hardened DCC download and archive extraction.** IRC-supplied filenames must now be single path segments, archive entry paths are validated against their full archive headers, non-regular archive entries are rejected, extraction is capped at 1 GiB, and downloaded/extracted files can no longer overwrite existing files. Duplicate names receive numbered suffixes instead.
+- **Updated the Go toolchain and runtime dependencies.** The build now uses Go 1.27.5 instead of end-of-life Go 1.25. The unmaintained `mholt/archiver` package was replaced with `mholt/archives` and `rardecode/v2`; compression, crypto, system, text, router, and lz4 dependencies were refreshed. Frontend updates move Vue, Vite, Vitest, PostCSS, Autoprefixer, and test tooling to current compatible versions; production `npm audit` now reports zero vulnerabilities.
+
+### Fixed
+
+- **Vitest unit tests no longer collect Playwright browser specs.** `npm test` now runs only the frontend unit test suite, while Playwright tests remain available through `npm run test:e2e`.
+- **Corrected stale documentation.** Docker and README documentation now describe the shared IRC connection model, current browser-download behavior, the `abo-pipeline` calibre post-processor, optional IRC nicknames, the actual linux/amd64 image platform, and the need to put the unauthenticated web interface behind a trusted network boundary.
+
+### Changed
+
+- **CI now verifies before publishing.** Pushes must pass Go tests with the race detector, `go vet`, frontend unit tests, a frontend production build, and a high-severity production dependency audit before the workflow creates a release tag or publishes Docker images.
+
 ## v0.4.18 - 2026-12-20
 
 ### Fixed
