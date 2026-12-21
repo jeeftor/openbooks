@@ -2,7 +2,7 @@
         dev dev-mobile dev-mock dev-mock-mobile \
         dev1 dev2 dev-mock1 dev-mock2 \
         build build-frontend build-backend build-release \
-        test test-go test-frontend type-check \
+        test test-go test-frontend test-e2e type-check \
         lint lint-go lint-frontend \
         fmt fmt-go fmt-frontend \
         docker docker-run \
@@ -42,7 +42,8 @@ help:
 	@echo "  make type-check        Run vue-tsc type checking"
 	@echo "  make test              Run all tests (Go + frontend)"
 	@echo "  make test-go           Go tests only"
-	@echo "  make test-frontend     Frontend tests only (if configured)"
+	@echo "  make test-frontend     Frontend unit tests only"
+	@echo "  make test-e2e          Playwright browser tests (requires dev servers)"
 	@echo "  make lint              Run all linters"
 	@echo "  make fmt               Format all code"
 	@echo ""
@@ -197,6 +198,9 @@ test-go:
 
 test-frontend:
 	cd server/app && npm test --if-present
+
+test-e2e:
+	cd server/app && npm run test:e2e
 
 type-check:
 	@echo "Running vue-tsc type check..."
