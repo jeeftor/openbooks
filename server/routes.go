@@ -350,10 +350,45 @@ func (server *server) getAllBooksHandler() http.HandlerFunc {
 	}
 }
 
+// resolveLibraryPath converts a user-supplied library-relative path into an
+// absolute path while ensuring the result remains inside downloadDir.
+func resolveLibraryPath(downloadDir, relPath string) (string, error) {
+	if relPath == "" || strings.ContainsRune(relPath, 0) {
+		return "", fmt.Errorf("invalid library path")
+	}
+
+	cleaned := filepath.Clean(filepath.FromSlash(relPath))
+	if cleaned == "." || filepath.IsAbs(cleaned) || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("library path escapes download directory")
+	}
+
+	root, err := filepath.Abs(downloadDir)
+	if err != nil {
+		return "", err
+	}
+	candidate := filepath.Join(root, cleaned)
+	relToRoot, err := filepath.Rel(root, candidate)
+	if err != nil {
+		return "", err
+	}
+	if relToRoot == ".." || strings.HasPrefix(relToRoot, ".."+string(filepath.Separator)) || filepath.IsAbs(relToRoot) {
+		return "", fmt.Errorf("library path escapes download directory")
+	}
+	return candidate, nil
+}
+
 func (server *server) getBookHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		relPath, _ := url.PathUnescape(chi.URLParam(r, "*"))
-		bookPath := filepath.Join(server.config.DownloadDir, filepath.FromSlash(relPath))
+		relPath, err := url.PathUnescape(chi.URLParam(r, "*"))
+		if err != nil {
+			http.Error(w, "Invalid library path.", http.StatusBadRequest)
+			return
+		}
+		bookPath, err := resolveLibraryPath(server.config.DownloadDir, relPath)
+		if err != nil {
+			http.Error(w, "Invalid library path.", http.StatusBadRequest)
+			return
+		}
 
 		http.ServeFile(w, r, bookPath)
 	}
@@ -375,7 +410,11 @@ func (server *server) deleteBooksHandler() http.HandlerFunc {
 			return
 		}
 
-		bookPath := filepath.Join(server.config.DownloadDir, filepath.FromSlash(relPath))
+		bookPath, err := resolveLibraryPath(server.config.DownloadDir, relPath)
+		if err != nil {
+			http.Error(w, "Invalid library path.", http.StatusBadRequest)
+			return
+		}
 		err = os.Remove(bookPath)
 		if err != nil {
 			server.log.Printf("Error deleting book file: %s\n", err)

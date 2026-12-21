@@ -2,10 +2,16 @@ package server
 
 import (
 	"archive/zip"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/go-chi/chi/v5"
 )
 
 func writeLibraryTestEPUB(t *testing.T, filePath string) {
@@ -64,5 +70,73 @@ func TestLibraryFileFromPathFallsBackToOrganizedPath(t *testing.T) {
 
 	if book.Author != "Writer" || book.Title != "Novel" || book.Format != "mobi" {
 		t.Fatalf("unexpected fallback details: %#v", book)
+	}
+}
+
+func TestResolveLibraryPath(t *testing.T) {
+	root := t.TempDir()
+
+	valid, err := resolveLibraryPath(root, "Author/Title/book.epub")
+	if err != nil {
+		t.Fatalf("valid path rejected: %v", err)
+	}
+	want := filepath.Join(root, "Author", "Title", "book.epub")
+	if valid != want {
+		t.Fatalf("resolveLibraryPath() = %q, want %q", valid, want)
+	}
+
+	for _, path := range []string{
+		"",
+		"..",
+		"../outside.txt",
+		"nested/../../outside.txt",
+		"/etc/passwd",
+		"book\x00.epub",
+	} {
+		if _, err := resolveLibraryPath(root, path); err == nil {
+			t.Fatalf("resolveLibraryPath(%q) unexpectedly succeeded", path)
+		}
+	}
+}
+
+func TestLibraryHandlersRejectEncodedTraversal(t *testing.T) {
+	root := t.TempDir()
+	books := filepath.Join(root, "books")
+	if err := os.MkdirAll(filepath.Join(books, "Author"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "outside.txt"), []byte("secret"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(books, "Author", "book.epub"), []byte("book"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &server{
+		config: &Config{DownloadDir: books},
+		log:    log.New(io.Discard, "", 0),
+	}
+	router := chi.NewRouter()
+	router.Get("/library/*", s.getBookHandler())
+	router.Delete("/library/*", s.deleteBooksHandler())
+
+	// Go's HTTP layer decodes %25 to %, and the handler's explicit PathUnescape
+	// then decodes %2e%2e%2f to ../. This used to escape the library root.
+	traversalPath := "/library/%252e%252e%252foutside.txt"
+	for _, method := range []string{http.MethodGet, http.MethodDelete} {
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest(method, traversalPath, nil))
+		if recorder.Code != http.StatusBadRequest {
+			t.Fatalf("%s traversal status = %d, want %d (body %q)", method, recorder.Code, http.StatusBadRequest, recorder.Body.String())
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "outside.txt")); err != nil || string(data) != "secret" {
+		t.Fatalf("outside file was modified or removed: data=%q err=%v", data, err)
+	}
+
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/library/Author/book.epub", nil))
+	if recorder.Code != http.StatusOK || recorder.Body.String() != "book" {
+		t.Fatalf("valid library read status/body = %d/%q", recorder.Code, recorder.Body.String())
 	}
 }
