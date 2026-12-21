@@ -50,19 +50,19 @@ OpenBooks ABS is not affiliated with Audiobookshelf.
 
 ## How This Fork Differs
 
-OpenBooks ABS is disk-first. Upstream OpenBooks historically focused on delivering downloaded files back to the browser, with persistence as an option. This fork removes that browser-download-centered workflow: downloads are saved to the configured directory, and the browser UI is used to search, monitor, rename, and organize.
+OpenBooks ABS is disk-first. Upstream OpenBooks historically focused on delivering downloaded files back to the browser, with persistence as an option. In this fork, downloads are saved to the configured directory, and the browser UI is used to search, monitor, rename, and organize them. A completed save can also trigger a browser download as a convenience, but the organized file on disk is the primary artifact.
 
 Important differences from upstream:
 
 - Better mobile support in the browser UI.
-- Multiple browser sessions can use the app at the same time, each with its own IRC connection and download flow.
+- Multiple browser sessions and tabs can use the app at the same time while sharing one IRC connection. Search and download activity remains scoped to the initiating session or tab.
 - A rename workflow after download, including metadata-based naming suggestions.
 - EPUB metadata and cover extraction before saving.
 - Optional EPUB internal metadata rewrite when you confirm a renamed book.
 - Rename choices that can save into Audiobookshelf-style author/title paths.
 - Configurable space replacement for folder names, such as `Author.Name/Book.Title/`.
 - Post-process hooks that run after each download, with the file path appended automatically.
-- A prebuilt Calibre Docker image that runs `ebook-polish` on downloaded EPUBs.
+- A prebuilt Calibre Docker image that runs the bundled `abo-pipeline` on downloaded EPUBs: `ebook-polish` cleanup followed by audiobook-organizer placement.
 - Activity logs for download, cleaning, rename, and save steps.
 - A local testing `--dev` mode that preserves the raw download beside the cleaned file as `Title.orig.epub`.
 
@@ -74,7 +74,7 @@ Two image variants are published to GitHub Container Registry. Each variant is a
 |-----|-------------|
 | `ghcr.io/jeeftor/openbooks-abs:latest` | Minimal image. Saves downloads to disk with no default post-processing. |
 | `ghcr.io/jeeftor/openbooks:latest` | Backwards-compatible alias for the minimal image. |
-| `ghcr.io/jeeftor/openbooks-abs:latest-calibre` | Includes Calibre CLI tools and runs `ebook-polish` on downloaded EPUBs by default. |
+| `ghcr.io/jeeftor/openbooks-abs:latest-calibre` | Includes Calibre CLI tools and audiobook-organizer, running the `abo-pipeline` post-processor on downloaded EPUBs by default. |
 | `ghcr.io/jeeftor/openbooks:latest-calibre` | Backwards-compatible alias for the Calibre image. |
 
 Semver releases follow the same pattern for both image names:
@@ -96,14 +96,17 @@ docker run -p 8080:80 \
   ghcr.io/jeeftor/openbooks-abs:latest-calibre
 ```
 
+> [!WARNING]
+> OpenBooks ABS does not currently provide built-in user authentication. Do not expose its port directly to the internet or an untrusted network. Run it on a trusted LAN only, or place it behind a VPN such as Tailscale or an authenticating reverse proxy.
+
 By default, the Calibre image starts the server with:
 
 - `--dir /books`
 - `--port 80`
-- `--post-process-cmd ebook-polish,...`
+- `--post-process-cmd abo-pipeline`
 - `--dev`
 
-That means the cleaned EPUB is saved normally, and the original pre-polish EPUB is kept beside it as `.orig.epub` for comparison.
+The `abo-pipeline` script first runs `ebook-polish`, then uses audiobook-organizer in flat mode to place the book under `/books` in an author/title layout. Pipeline output is also appended to `/books/.abo-pipeline.log`. Because `--dev` is enabled, the original pre-polish EPUB is kept beside the cleaned file as `.orig.epub` for comparison.
 
 ### Custom Server Command
 
@@ -241,7 +244,7 @@ Because both containers mount `./books`, a book saved by OpenBooks ABS to `./boo
 
 Post-processing is intentionally generic. The server runs the configured command after the book is downloaded and before the final rename/save flow. The downloaded file path is appended automatically.
 
-The Calibre image uses `ebook-polish`, for example:
+The Calibre image uses `abo-pipeline` by default. You can replace that pipeline with direct `ebook-polish` cleanup, for example:
 
 ```bash
 --post-process-cmd "ebook-polish,--embed-fonts,--subset-fonts,--smarten-punctuation,--upgrade-book,--remove-unused-css,--compress-images,--add-soft-hyphens"
@@ -425,4 +428,4 @@ Useful targets:
 - TypeScript
 - Vite
 - Tailwind CSS
-- Calibre `ebook-polish` in the `latest-calibre` image
+- Calibre `ebook-polish` and audiobook-organizer in the `latest-calibre` image

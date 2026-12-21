@@ -39,11 +39,10 @@ Use the `environment` property to optionally set a custom base path for the serv
 
 `ghcr.io/jeeftor/openbooks-abs:latest-calibre`
 
-: Includes Calibre tools (ebook-polish) for post-processing.
+: Includes Calibre tools and audiobook-organizer. The default `abo-pipeline` post-processor runs `ebook-polish` and then organizes the completed download under `/books`.
 
 ## Image Platforms
 
 - `linux/amd64`
-- `linux/arm64`
 
 [^1]: Tools like [Watchtower](https://containrrr.dev/watchtower/) can check for updates, pull images, and restart containers automatically.
