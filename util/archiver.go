@@ -1,56 +1,96 @@
 package util
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 
-	"github.com/mholt/archiver/v3"
+	"github.com/mholt/archives"
 )
 
 var (
 	ErrNotFullyCopied = errors.New("didn't copy entire file from the archive")
 )
 
+const maxArchiveExtractSize int64 = 1 << 30 // 1 GiB
+
 func ExtractArchive(archivePath string) (string, error) {
-	// Our path will have a .temp appended to it so we can't rely on the automatic file-extension based archive extractor selection.
-	// This code was taken from the archiver.Walk(archive string, walkFn WalkFunc) error function.
-	// We just remove .temp before trying to find a matching archive extractor.
-	wIface, err := archiver.ByExtension(archivePath[:len(archivePath)-len(".temp")])
+	input, err := os.Open(archivePath)
 	if err != nil {
 		return "", err
 	}
-	w, ok := wIface.(archiver.Walker)
+	defer input.Close()
+
+	format, stream, err := archives.Identify(context.Background(), archiveIdentityName(archivePath), input)
+	if err != nil {
+		return "", err
+	}
+	extractor, ok := format.(archives.Extractor)
 	if !ok {
-		return "", fmt.Errorf("format specified by archive filename is not a walker format: %s (%T)", archivePath, wIface)
+		return "", fmt.Errorf("format specified by archive filename is not extractable: %s (%T)", archivePath, format)
 	}
 
+	destinationDir := filepath.Dir(archivePath)
 	var newPath string
-	err = w.Walk(archivePath, func(f archiver.File) error {
-		newPath = filepath.Join(filepath.Dir(archivePath), f.Name()+".temp")
+	err = extractor.Extract(context.Background(), stream, func(ctx context.Context, entry archives.FileInfo) error {
+		if entry.IsDir() {
+			return nil
+		}
+		if !entry.Mode().IsRegular() {
+			return fmt.Errorf("unsupported non-regular archive entry: %s", entry.NameInArchive)
+		}
+		entryPath := entry.NameInArchive
+		if _, err := ResolvePathWithin(destinationDir, entryPath); err != nil {
+			return fmt.Errorf("unsafe archive entry %q: %w", entryPath, err)
+		}
 
-		out, err := os.Create(newPath)
+		// Archives downloaded from IRC normally contain one book, sometimes inside
+		// a wrapping directory. Flatten the selected entry and never let archive
+		// paths control the extraction destination.
+		entryName := filepath.Base(filepath.FromSlash(entryPath))
+		out, candidatePath, err := OpenUniqueTempFile(destinationDir, entryName)
 		if err != nil {
 			return err
 		}
 
-		copied, err := io.Copy(out, f)
+		source, err := entry.Open()
 		if err != nil {
+			out.Close()
+			os.Remove(candidatePath)
 			return err
 		}
-		if copied != f.Size() {
+		copied, copyErr := io.Copy(out, io.LimitReader(source, maxArchiveExtractSize+1))
+		sourceCloseErr := source.Close()
+		closeErr := out.Close()
+		if copyErr != nil {
+			os.Remove(candidatePath)
+			return copyErr
+		}
+		if sourceCloseErr != nil {
+			os.Remove(candidatePath)
+			return sourceCloseErr
+		}
+		if closeErr != nil {
+			os.Remove(candidatePath)
+			return closeErr
+		}
+		if copied > maxArchiveExtractSize {
+			os.Remove(candidatePath)
+			return fmt.Errorf("archive entry %q exceeds maximum extracted size", entryPath)
+		}
+		if entry.Size() >= 0 && copied != entry.Size() {
+			os.Remove(candidatePath)
 			return ErrNotFullyCopied
 		}
 
-		err = out.Close()
-		if err != nil {
-			return err
-		}
-
-		return nil
+		newPath = candidatePath
+		return fs.SkipAll
 	})
 
 	if err != nil {
@@ -69,13 +109,18 @@ func ExtractArchive(archivePath string) (string, error) {
 	}
 }
 
+func archiveIdentityName(path string) string {
+	name := filepath.Base(path)
+	return strings.TrimSuffix(name, ".temp")
+}
+
 // IsArchive returns true if the file at the given path is an archive that can
 // be extracted. Returns false otherwise.
 func IsArchive(path string) bool {
-	if filepath.Ext(path) == ".temp" {
-		path = path[:len(path)-len(".temp")]
+	format, _, err := archives.Identify(context.Background(), archiveIdentityName(path), nil)
+	if err != nil {
+		return false
 	}
-
-	_, err := archiver.ByExtension(path)
-	return err == nil
+	_, ok := format.(archives.Extractor)
+	return ok
 }

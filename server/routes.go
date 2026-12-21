@@ -19,6 +19,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jeeftor/openbooks/core"
+	"github.com/jeeftor/openbooks/util"
 )
 
 //go:embed app/dist
@@ -353,28 +354,7 @@ func (server *server) getAllBooksHandler() http.HandlerFunc {
 // resolveLibraryPath converts a user-supplied library-relative path into an
 // absolute path while ensuring the result remains inside downloadDir.
 func resolveLibraryPath(downloadDir, relPath string) (string, error) {
-	if relPath == "" || strings.ContainsRune(relPath, 0) {
-		return "", fmt.Errorf("invalid library path")
-	}
-
-	cleaned := filepath.Clean(filepath.FromSlash(relPath))
-	if cleaned == "." || filepath.IsAbs(cleaned) || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("library path escapes download directory")
-	}
-
-	root, err := filepath.Abs(downloadDir)
-	if err != nil {
-		return "", err
-	}
-	candidate := filepath.Join(root, cleaned)
-	relToRoot, err := filepath.Rel(root, candidate)
-	if err != nil {
-		return "", err
-	}
-	if relToRoot == ".." || strings.HasPrefix(relToRoot, ".."+string(filepath.Separator)) || filepath.IsAbs(relToRoot) {
-		return "", fmt.Errorf("library path escapes download directory")
-	}
-	return candidate, nil
+	return util.ResolvePathWithin(downloadDir, relPath)
 }
 
 func (server *server) getBookHandler() http.HandlerFunc {
