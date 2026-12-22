@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## v0.4.20 - 2026-12-22
+
+### Security
+
+- **Eliminated the remaining npm audit findings in the frontend test toolchain.** Targeted dependency overrides update the vulnerable transitive `parse5`, `glob`, `editorconfig`, and `minimatch` packages used by `jsdom` and `@vue/test-utils`; `npm audit` now reports zero vulnerabilities across the complete frontend dependency tree.
+
 ## v0.4.19 - 2026-12-21
 
 ### Security

@@ -31,5 +31,17 @@
     "vite": "^6.4.6",
     "vitest": "^4.1.12",
     "vue-tsc": "^3.4.1"
+  },
+  "overrides": {
+    "@vue/test-utils": {
+      "js-beautify": {
+        "editorconfig": "4.0.3",
+        "glob": "14.0.9",
+        "minimatch": "11.0.10"
+      }
+    },
+    "jsdom": {
+      "parse5": "8.1.1"
+    }
   }
 }
